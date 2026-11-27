@@ -2,3 +2,4 @@
 .vscode
 platformio.local.ini
 .claude
+tools/shuriken-files/shuriken-files

@@ -7,6 +7,7 @@ bool controllerMtpStorageBegin(SdFat& sd, FsFile& active_log);
 
 // Make the SD storage visible after boot-time update processing is complete.
 void controllerMtpStorageSetReady(bool ready);
+bool controllerMtpStorageReady();
 
 // Run deferred MTP filesystem work from core0 rather than the USB IRQ.
 void controllerMtpStorageTask();

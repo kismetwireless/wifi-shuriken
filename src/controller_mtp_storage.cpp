@@ -836,6 +836,10 @@ void controllerMtpStorageSetReady(bool ready) {
   storage_ready = ready;
 }
 
+bool controllerMtpStorageReady() {
+  return storage_ready;
+}
+
 void controllerMtpStorageTask() {
   serviceTransferReleaseRequests();
 

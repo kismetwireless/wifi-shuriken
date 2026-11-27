@@ -69,6 +69,7 @@ reply record echoing its sequence number and a status byte.
 | `GET_STATUS` (0x08) | Replies, then queues a status record immediately. |
 | `GET_RADIO_INFO` (0x09) | Replies with each radio's supported channels, channel widths and regulatory data (see [Radio capabilities](#radio-capabilities)). Works in any mode, with or without a session. |
 | `STOP` (0x03) | Ends the session; the device returns to scanning. |
+| `LIST_DIR` (0x0A), `READ_FILE` (0x0B), `CANCEL_FILE` (0x0C) | SD card file access, independent of MTP and of any session (see [SD card files](#sd-card-files)). |
 
 Defaults after `HELLO`: slots on channels 1, 6, 11, 36, 44, 149; management and
 data frames (control frames filtered); no snaplen; data mode `PASS_HANDSHAKE`;
@@ -89,7 +90,8 @@ Any of these returns the device to scanning, with the same teardown:
 |---|---|
 | `OK` (0) | Accepted. For `START`, capture begins asynchronously (see below). |
 | `INVALID` (−2) | Bad slot mask, channel, hop list or lengths. |
-| `BUSY` (−5) | A synthetic `START` arrived while core1 is still tearing down the last radio session. Retry after a few tens of milliseconds; it has taken ~60 ms in testing. |
+| `BUSY` (−5) | A synthetic `START` arrived while core1 is still tearing down the last radio session. Retry after a few tens of milliseconds; it has taken ~60 ms in testing. For file commands: the CSV logger or an MTP transfer holds the SD card; retry. |
+| `NOT_FOUND` (−6), `IO_ERROR` (−7), `NO_STORAGE` (−8) | File commands only: no such path, SD read/seek failure, or no SD card mounted. |
 
 `START` replies as soon as the request is recorded. Slots come up over the next
 tens to hundreds of milliseconds; watch the status records to see each slot
@@ -340,6 +342,52 @@ On this hardware every radio reports the same thing:
 record because `esp_wifi_set_channel` does not enforce the country; that
 matters for transmitting, not for passive capture. Capture currently always
 tunes 20 MHz.
+
+## SD card files
+
+The capture interface can also list and read the SD card, so a host doesn't
+need an MTP client (macOS has none). This is reported as the `FILES`
+capability (bit 3) from protocol revision 2026.11.1. Paths are absolute, end
+the command body without a NUL, and are at most 200 bytes; an empty path is
+`/`.
+
+- `LIST_DIR` takes a cookie and a directory path and replies with one page
+  (up to `USB_CAPTURE_DIR_PAGE_BYTES`, 1 KiB) of entries: size, FAT
+  modification date/time (UTC), directory/hidden flags and name. Start with
+  cookie 0 and send back each reply's `next_cookie` until a reply has
+  `DIR_END`. The cookie is the directory position, so the device keeps no
+  listing state between pages.
+- `READ_FILE` takes an offset, a length (0 = to the end) and a file path. The
+  reply has the file size, the byte count that will follow and the
+  modification time. The device then streams `FILE_DATA` (0x83) records whose
+  `seq` is the command's: each has the file offset of its bytes (up to
+  `USB_CAPTURE_FILE_CHUNK_BYTES`, 4 KiB), and the last has `FILE_LAST` (with
+  `FILE_ERROR` if an SD read failed). There is always at least one record.
+- `CANCEL_FILE`, a new `READ_FILE`, or `HELLO` ends a transfer early, without
+  a `FILE_LAST` record; so does a host that stops reading for 5 s. A record
+  already being sent is finished, so the host should drop `FILE_DATA` whose
+  `seq` it isn't expecting.
+
+The CSV log being written is flushed before it is listed or read, so the host
+sees its current size. SD access only tries the storage lock: while the logger
+or an MTP transfer holds it, file commands answer `BUSY` and a transfer waits.
+`FILE_DATA` is sent after replies and before packet records, so reading a file
+during a capture session can cost packet ring drops.
+
+The host tool is `tools/shuriken-files` (Go, uses libusb through gousb):
+
+```
+cd tools/shuriken-files && go build
+./shuriken-files ls -l -h
+./shuriken-files get -o logs 'shuriken_*.csv'
+./shuriken-files get -r -o backup /
+./shuriken-files cat '/shuriken_*.csv' | head
+```
+
+Patterns take `*`, `?` and `[...]` in any path component and ignore case; quote
+them so the shell leaves them alone. Like any client of this interface, the
+tool sends `HELLO`, which stops a capture session another program left
+running.
 
 ## Unaffected while monitoring
 

@@ -337,6 +337,15 @@
 #ifndef USB_CAPTURE_SYNTHETIC_MAX_PER_LOOP
 #define USB_CAPTURE_SYNTHETIC_MAX_PER_LOOP 32
 #endif
+// File bytes read from SD per FILE_DATA record. A multiple of 512 keeps SD
+// reads sector-aligned.
+#ifndef USB_CAPTURE_FILE_CHUNK_BYTES
+#define USB_CAPTURE_FILE_CHUNK_BYTES 4096
+#endif
+// Largest LIST_DIR reply payload; must leave room in the control ring.
+#ifndef USB_CAPTURE_DIR_PAGE_BYTES
+#define USB_CAPTURE_DIR_PAGE_BYTES 1024
+#endif
 
 #if defined(USE_TINYUSB)
 // USB string descriptor defaults for TinyUSB builds.

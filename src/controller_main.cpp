@@ -22,6 +22,7 @@
 #include "controller_scanner_runtime.h"
 #include "controller_status.h"
 #include "controller_usb_capture.h"
+#include "controller_usb_files.h"
 #include "controller_update_runtime.h"
 
 // Top-level controller orchestration lives here after the runtime split.
@@ -338,6 +339,7 @@ void setup() {
   // Register the capture interface after the NMEA CDC so the pre-existing
   // interface numbers (and host-side port names derived from them) are stable.
   capture_registered = controllerUsbCaptureBegin();
+  controllerUsbFilesBegin(sd, logFile);
   // Reattach so descriptor changes applied in setup() are visible on hosts
   // that enumerated immediately.
   if (TinyUSBDevice.mounted()) {

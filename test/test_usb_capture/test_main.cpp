@@ -43,6 +43,30 @@ void test_protocol_values_are_stable() {
   TEST_ASSERT_EQUAL_HEX8(0x80, USB_CAPTURE_REC_REPLY);
   TEST_ASSERT_EQUAL_HEX8(0x81, USB_CAPTURE_REC_PACKET);
   TEST_ASSERT_EQUAL_HEX8(0x82, USB_CAPTURE_REC_STATUS);
+  TEST_ASSERT_EQUAL_HEX8(0x0A, USB_CAPTURE_CMD_LIST_DIR);
+  TEST_ASSERT_EQUAL_HEX8(0x0B, USB_CAPTURE_CMD_READ_FILE);
+  TEST_ASSERT_EQUAL_HEX8(0x0C, USB_CAPTURE_CMD_CANCEL_FILE);
+  TEST_ASSERT_EQUAL_HEX8(0x83, USB_CAPTURE_REC_FILE_DATA);
+}
+
+void test_file_record_field_offsets() {
+  TEST_ASSERT_EQUAL_UINT32(4, offsetof(UsbCaptureDirListHeader, count));
+  TEST_ASSERT_EQUAL_UINT32(6, offsetof(UsbCaptureDirListHeader, flags));
+  TEST_ASSERT_EQUAL_UINT32(8, offsetof(UsbCaptureDirEntry, fat_date));
+  TEST_ASSERT_EQUAL_UINT32(12, offsetof(UsbCaptureDirEntry, flags));
+  TEST_ASSERT_EQUAL_UINT32(13, offsetof(UsbCaptureDirEntry, name_len));
+  TEST_ASSERT_EQUAL_UINT32(8, offsetof(UsbCaptureReadFileCommand, length));
+  TEST_ASSERT_EQUAL_UINT32(8, offsetof(UsbCaptureReadFileReply, length));
+  TEST_ASSERT_EQUAL_UINT32(16, offsetof(UsbCaptureReadFileReply, fat_date));
+  TEST_ASSERT_EQUAL_UINT32(8, offsetof(UsbCaptureFileDataHeader, flags));
+
+  UsbCaptureFileDataHeader data = {};
+  data.offset = 0x0102030405060708ull;
+  data.flags = USB_CAPTURE_FILE_LAST;
+  uint8_t raw[sizeof(data)];
+  memcpy(raw, &data, sizeof(data));
+  const uint8_t expected[] = {0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x01, 0, 0, 0};
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, raw, sizeof(expected));
 }
 
 void test_record_header_wire_layout() {
@@ -69,7 +93,7 @@ void test_info_protocol_revision() {
   TEST_ASSERT_EQUAL_UINT32(26, offsetof(UsbCaptureInfo, proto_rev_month));
   TEST_ASSERT_EQUAL_UINT32(27, offsetof(UsbCaptureInfo, proto_rev_number));
   TEST_ASSERT_EQUAL_UINT16(2026, USB_CAPTURE_PROTO_REV_YEAR);
-  TEST_ASSERT_EQUAL_UINT8(10, USB_CAPTURE_PROTO_REV_MONTH);
+  TEST_ASSERT_EQUAL_UINT8(11, USB_CAPTURE_PROTO_REV_MONTH);
   TEST_ASSERT_EQUAL_UINT8(1, USB_CAPTURE_PROTO_REV_NUMBER);
 }
 
@@ -202,6 +226,7 @@ int main(int, char**) {
   RUN_TEST(test_protocol_values_are_stable);
   RUN_TEST(test_record_header_wire_layout);
   RUN_TEST(test_packet_header_field_offsets);
+  RUN_TEST(test_file_record_field_offsets);
   RUN_TEST(test_info_protocol_revision);
   RUN_TEST(test_channel_validation);
   RUN_TEST(test_ring_capacity_validation);

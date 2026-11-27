@@ -21,7 +21,7 @@ static constexpr uint8_t USB_CAPTURE_PROTO_VERSION = 1;
 // Bump it whenever the wire format or command semantics change; the record
 // header's proto_version only changes for incompatible framing.
 static constexpr uint16_t USB_CAPTURE_PROTO_REV_YEAR = 2026;
-static constexpr uint8_t USB_CAPTURE_PROTO_REV_MONTH = 10;
+static constexpr uint8_t USB_CAPTURE_PROTO_REV_MONTH = 11;
 static constexpr uint8_t USB_CAPTURE_PROTO_REV_NUMBER = 1;
 
 // Interface identification so hosts can find the capture interface without
@@ -45,10 +45,14 @@ enum UsbCaptureRecordType : uint8_t {
   USB_CAPTURE_CMD_SET_FILTER  = 0x07,
   USB_CAPTURE_CMD_GET_STATUS  = 0x08,
   USB_CAPTURE_CMD_GET_RADIO_INFO = 0x09,
+  USB_CAPTURE_CMD_LIST_DIR    = 0x0A,
+  USB_CAPTURE_CMD_READ_FILE   = 0x0B,
+  USB_CAPTURE_CMD_CANCEL_FILE = 0x0C,
   // Device -> host.
   USB_CAPTURE_REC_REPLY       = 0x80,
   USB_CAPTURE_REC_PACKET      = 0x81,
   USB_CAPTURE_REC_STATUS      = 0x82,
+  USB_CAPTURE_REC_FILE_DATA   = 0x83,
 };
 
 enum UsbCaptureReplyStatus : int8_t {
@@ -59,12 +63,17 @@ enum UsbCaptureReplyStatus : int8_t {
   USB_CAPTURE_REPLY_NOT_ACTIVE = -4,
   // The previous radio session is still being torn down; retry shortly.
   USB_CAPTURE_REPLY_BUSY = -5,
+  USB_CAPTURE_REPLY_NOT_FOUND = -6,
+  USB_CAPTURE_REPLY_IO_ERROR = -7,
+  // The SD card is missing or not mounted yet.
+  USB_CAPTURE_REPLY_NO_STORAGE = -8,
 };
 
 // Capability bits reported in UsbCaptureInfo.capabilities.
 static constexpr uint32_t USB_CAPTURE_CAP_SYNTHETIC = (1u << 0);
 static constexpr uint32_t USB_CAPTURE_CAP_RADIO_MONITOR = (1u << 1);
 static constexpr uint32_t USB_CAPTURE_CAP_CHANNEL_HOP = (1u << 2);
+static constexpr uint32_t USB_CAPTURE_CAP_FILES = (1u << 3);
 
 // UsbCaptureStartCommand.flags.
 static constexpr uint8_t USB_CAPTURE_START_SYNTHETIC = (1u << 0);
@@ -291,6 +300,79 @@ struct __attribute__((packed)) UsbCaptureStatusHeader {
   uint32_t ring_drop_bytes;
 };
 
+// ---- SD card files ----
+//
+// LIST_DIR and READ_FILE end their fixed body with a path: the rest of the
+// command, not NUL-terminated, absolute ("/", "/logs/a.csv"). An empty path
+// means "/".
+static constexpr uint16_t USB_CAPTURE_MAX_PATH_BYTES = 200;
+
+// LIST_DIR returns one page of entries per command. Start with cookie 0 and
+// send each reply's next_cookie until the reply has USB_CAPTURE_DIR_END.
+struct __attribute__((packed)) UsbCaptureListDirCommand {
+  uint32_t cookie;
+  uint32_t reserved;
+};
+
+// UsbCaptureDirListHeader.flags.
+static constexpr uint8_t USB_CAPTURE_DIR_END = (1u << 0);
+
+// LIST_DIR reply payload: this header, then count UsbCaptureDirEntry values,
+// each followed by name_len bytes of name.
+struct __attribute__((packed)) UsbCaptureDirListHeader {
+  uint32_t next_cookie;
+  uint16_t count;
+  uint8_t flags;
+  uint8_t reserved;
+};
+
+// UsbCaptureDirEntry.flags.
+static constexpr uint8_t USB_CAPTURE_ENTRY_DIR = (1u << 0);
+static constexpr uint8_t USB_CAPTURE_ENTRY_HIDDEN = (1u << 1);
+
+// Times are raw FAT date/time fields (the controller writes them in UTC):
+// date = (year - 1980) << 9 | month << 5 | day,
+// time = hour << 11 | minute << 5 | second / 2. Zero when unset.
+struct __attribute__((packed)) UsbCaptureDirEntry {
+  uint64_t size;
+  uint16_t fat_date;
+  uint16_t fat_time;
+  uint8_t flags;
+  uint8_t name_len;
+};
+
+// READ_FILE streams length bytes from offset (0 = to the end of the file).
+// The reply comes first, then FILE_DATA records whose seq is the READ_FILE
+// command's seq; the last one has USB_CAPTURE_FILE_LAST, and there is always
+// at least one. A new READ_FILE, CANCEL_FILE or HELLO ends a transfer early
+// without a LAST record, as does a host that stops reading for
+// USB_CAPTURE_KEEPALIVE_TIMEOUT_MS.
+struct __attribute__((packed)) UsbCaptureReadFileCommand {
+  uint64_t offset;
+  uint64_t length;
+};
+
+struct __attribute__((packed)) UsbCaptureReadFileReply {
+  uint64_t file_size;
+  // Bytes that will follow in FILE_DATA records.
+  uint64_t length;
+  uint16_t fat_date;
+  uint16_t fat_time;
+  uint32_t reserved;
+};
+
+// UsbCaptureFileDataHeader.flags.
+static constexpr uint8_t USB_CAPTURE_FILE_LAST = (1u << 0);
+// The SD read failed: the transfer ends here, short of length.
+static constexpr uint8_t USB_CAPTURE_FILE_ERROR = (1u << 1);
+
+// Followed by the file bytes starting at offset.
+struct __attribute__((packed)) UsbCaptureFileDataHeader {
+  uint64_t offset;
+  uint8_t flags;
+  uint8_t reserved[3];
+};
+
 static_assert(sizeof(UsbCaptureRecordHeader) == 8, "UsbCaptureRecordHeader must be 8 bytes");
 static_assert(sizeof(UsbCaptureStartCommand) == 8, "UsbCaptureStartCommand must be 8 bytes");
 static_assert(sizeof(UsbCaptureSetChannelCommand) == 4, "UsbCaptureSetChannelCommand must be 4 bytes");
@@ -307,6 +389,15 @@ static_assert(sizeof(UsbCaptureRadioSlot) == 24, "UsbCaptureRadioSlot must be 24
 static_assert(offsetof(UsbCaptureRadioSlot, country_5g_mask) == 20,
               "country_5g_mask must stay 4-byte aligned in the reply");
 static_assert(sizeof(UsbCaptureChannelInfo) == 4, "UsbCaptureChannelInfo must be 4 bytes");
+static_assert(sizeof(UsbCaptureListDirCommand) == 8, "UsbCaptureListDirCommand must be 8 bytes");
+static_assert(sizeof(UsbCaptureDirListHeader) == 8, "UsbCaptureDirListHeader must be 8 bytes");
+static_assert(sizeof(UsbCaptureDirEntry) == 14, "UsbCaptureDirEntry must be 14 bytes");
+static_assert(sizeof(UsbCaptureReadFileCommand) == 16, "UsbCaptureReadFileCommand must be 16 bytes");
+static_assert(sizeof(UsbCaptureReadFileReply) == 24, "UsbCaptureReadFileReply must be 24 bytes");
+static_assert(sizeof(UsbCaptureFileDataHeader) == 12, "UsbCaptureFileDataHeader must be 12 bytes");
+static_assert(sizeof(UsbCaptureRecordHeader) + sizeof(UsbCaptureReadFileCommand) +
+                  USB_CAPTURE_MAX_PATH_BYTES <= USB_CAPTURE_MAX_COMMAND_BYTES,
+              "Largest file command must fit the command buffer");
 static_assert(sizeof(UsbCaptureRecordHeader) + sizeof(UsbCaptureSetHopCommand) +
                   USB_CAPTURE_MAX_HOP_CHANNELS * sizeof(UsbCaptureHopEntry) <=
                   USB_CAPTURE_MAX_COMMAND_BYTES,
