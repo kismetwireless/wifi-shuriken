@@ -75,11 +75,15 @@ REPLY_STATUS_NAMES = {
     -3: "UNSUPPORTED",
     -4: "NOT_ACTIVE",
     -5: "BUSY",
+    -6: "NOT_FOUND",
+    -7: "IO_ERROR",
+    -8: "NO_STORAGE",
 }
 
 CAP_SYNTHETIC = 1 << 0
 CAP_RADIO_MONITOR = 1 << 1
 CAP_CHANNEL_HOP = 1 << 2
+CAP_FILES = 1 << 3  # SD file listing and reads; see tools/shuriken-files.
 
 START_SYNTHETIC = 1 << 0
 HOP_STAGGER = 1 << 0
@@ -529,7 +533,8 @@ def main():
         proto, proto_rev, fw, slot_count, max_pkt,
         ",".join(n for b, n in ((CAP_SYNTHETIC, "synthetic"),
                                 (CAP_RADIO_MONITOR, "monitor"),
-                                (CAP_CHANNEL_HOP, "hop")) if caps & b) or "none"),
+                                (CAP_CHANNEL_HOP, "hop"),
+                                (CAP_FILES, "files")) if caps & b) or "none"),
         file=sys.stderr)
     if args.info:
         dev.close()

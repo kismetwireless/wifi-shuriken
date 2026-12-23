@@ -11,14 +11,15 @@
 #include "capture_ring.h"
 #include "class/vendor/vendor_device.h"
 #include "controller_scanner_runtime.h"
+#include "controller_usb_files.h"
 #include "dot11_filter.h"
 #include "radio_channels.h"
 #include "spi_protocol_shared.h"
 
 // This module owns the host-facing packet capture interface: the vendor-class
 // USB descriptor, host command parsing, per-slot capture configuration, the
-// packet/control rings, and the pump that drains them into the bulk IN
-// endpoint. Packets come from the synthetic beacon generator (core0) or, in a
+// packet/control rings, and the pump that drains them (and SD file reads from
+// controller_usb_files) into the bulk IN endpoint. Packets come from the synthetic beacon generator (core0) or, in a
 // radio session, from the scanner runtime on core1 through
 // controllerUsbCaptureQueuePacket(); the two never produce at the same time.
 
@@ -56,6 +57,9 @@ static_assert(CaptureRing::capacityValid(USB_CAPTURE_PACKET_RING_BYTES),
               "USB_CAPTURE_PACKET_RING_BYTES must be a power of two");
 static_assert(CaptureRing::capacityValid(USB_CAPTURE_CONTROL_RING_BYTES),
               "USB_CAPTURE_CONTROL_RING_BYTES must be a power of two");
+static_assert(sizeof(UsbCaptureRecordHeader) + sizeof(UsbCaptureReplyHeader) +
+                  USB_CAPTURE_DIR_PAGE_BYTES <= USB_CAPTURE_CONTROL_RING_BYTES / 2,
+              "LIST_DIR replies must leave room in the control ring");
 
 constexpr uint16_t FS_BULK_PACKET_SIZE = 64;
 constexpr uint32_t SYNTHETIC_MAX_RATE_PPS = 50000;
@@ -146,8 +150,11 @@ bool was_mounted = false;
 uint8_t cmd_buf[USB_CAPTURE_MAX_COMMAND_BYTES * 2];
 uint16_t cmd_len = 0;
 
-// USB TX pump: the record currently being streamed and its unsent bytes.
+// USB TX pump: the record currently being streamed and its unsent bytes. A
+// file record streams from the file module's stage buffer instead of a ring.
 CaptureRing* tx_ring = nullptr;
+const uint8_t* tx_file_record = nullptr;
+uint32_t tx_file_len = 0;
 uint32_t tx_remaining = 0;
 
 // Counters. Producer-side counters are written only by the packet producer.
@@ -247,7 +254,10 @@ bool queueControlRecord(uint8_t type, uint16_t seq, const void* body, uint16_t b
 
 void sendReply(uint8_t command, uint16_t seq, int8_t status,
                const void* payload = nullptr, uint16_t payload_len = 0) {
-  uint8_t body[sizeof(UsbCaptureReplyHeader) + sizeof(UsbCaptureInfo)] = {};
+  constexpr size_t kMaxPayload = sizeof(UsbCaptureInfo) > sizeof(UsbCaptureReadFileReply)
+      ? sizeof(UsbCaptureInfo)
+      : sizeof(UsbCaptureReadFileReply);
+  uint8_t body[sizeof(UsbCaptureReplyHeader) + kMaxPayload] = {};
   if (payload_len > sizeof(body) - sizeof(UsbCaptureReplyHeader)) {
     payload_len = 0;
   }
@@ -367,7 +377,9 @@ void stopSession() {
 void resetTransportLocked() {
   tud_vendor_write_clear();
   tx_ring = nullptr;
+  tx_file_record = nullptr;
   tx_remaining = 0;
+  controllerUsbFilesReset();
   packet_ring.discardAll();
   control_ring.discardAll();
   discard_packets_pending = false;
@@ -490,7 +502,8 @@ void handleHello(const UsbCaptureRecordHeader& hdr) {
   info.proto_version = USB_CAPTURE_PROTO_VERSION;
   info.slot_count = SLOT_COUNT;
   info.max_packet_bytes = USB_CAPTURE_MAX_PACKET_BYTES;
-  info.capabilities = USB_CAPTURE_CAP_CHANNEL_HOP | USB_CAPTURE_CAP_RADIO_MONITOR;
+  info.capabilities =
+      USB_CAPTURE_CAP_CHANNEL_HOP | USB_CAPTURE_CAP_RADIO_MONITOR | USB_CAPTURE_CAP_FILES;
 #if USB_CAPTURE_SYNTHETIC_ENABLED
   info.capabilities |= USB_CAPTURE_CAP_SYNTHETIC;
 #endif
@@ -741,6 +754,36 @@ void handleGetRadioInfo(const UsbCaptureRecordHeader& hdr) {
   queueControlRecord(USB_CAPTURE_REC_REPLY, hdr.seq, body, len);
 }
 
+void handleListDir(const UsbCaptureRecordHeader& hdr, const uint8_t* body, uint16_t len) {
+  static uint8_t reply_body[sizeof(UsbCaptureReplyHeader) + USB_CAPTURE_DIR_PAGE_BYTES];
+  uint16_t payload_len = 0;
+  const int8_t status = controllerUsbFilesListDir(
+      body, len, reply_body + sizeof(UsbCaptureReplyHeader),
+      USB_CAPTURE_DIR_PAGE_BYTES, payload_len);
+  if (status != USB_CAPTURE_REPLY_OK) {
+    sendReply(hdr.type, hdr.seq, status);
+    return;
+  }
+  UsbCaptureReplyHeader reply = {};
+  reply.command = hdr.type;
+  reply.status = status;
+  memcpy(reply_body, &reply, sizeof(reply));
+  queueControlRecord(USB_CAPTURE_REC_REPLY, hdr.seq, reply_body,
+                     static_cast<uint16_t>(sizeof(reply) + payload_len));
+}
+
+void handleReadFile(const UsbCaptureRecordHeader& hdr, const uint8_t* body, uint16_t len) {
+  UsbCaptureReadFileReply info = {};
+  const int8_t status = controllerUsbFilesStartRead(hdr.seq, body, len, info);
+  // The reply is queued before the first FILE_DATA record is staged, and the
+  // pump sends control records first, so it always arrives ahead of the data.
+  if (status != USB_CAPTURE_REPLY_OK) {
+    sendReply(hdr.type, hdr.seq, status);
+    return;
+  }
+  sendReply(hdr.type, hdr.seq, status, &info, sizeof(info));
+}
+
 // Caller holds __usb_mutex (HELLO resets the TinyUSB FIFO).
 void handleCommand(const UsbCaptureRecordHeader& hdr, const uint8_t* body, uint16_t len) {
   last_host_ms = nowMs();
@@ -779,6 +822,15 @@ void handleCommand(const UsbCaptureRecordHeader& hdr, const uint8_t* body, uint1
     case USB_CAPTURE_CMD_GET_RADIO_INFO:
       handleGetRadioInfo(hdr);
       return;
+    case USB_CAPTURE_CMD_LIST_DIR:
+      handleListDir(hdr, body, len);
+      return;
+    case USB_CAPTURE_CMD_READ_FILE:
+      handleReadFile(hdr, body, len);
+      return;
+    case USB_CAPTURE_CMD_CANCEL_FILE:
+      controllerUsbFilesCancel();
+      break;
     default:
       status = USB_CAPTURE_REPLY_UNKNOWN_COMMAND;
       break;
@@ -820,13 +872,15 @@ void serviceCommandsLocked() {
 }
 
 // Move queued records into the TinyUSB FIFO. Records are streamed one at a
-// time so control and packet records never interleave mid-record; control
-// records go first so replies are not stuck behind a packet backlog.
+// time so control, file, and packet records never interleave mid-record;
+// control records go first so replies are not stuck behind a backlog, then
+// file data the host asked for, then packets.
 // Caller holds __usb_mutex.
 void pumpTxLocked() {
   while (true) {
     if (tx_remaining == 0) {
       tx_ring = nullptr;
+      tx_file_record = nullptr;
       if (discard_packets_pending) {
         packet_ring.discardAll();
         discard_packets_pending = false;
@@ -834,6 +888,10 @@ void pumpTxLocked() {
       CaptureRing* next = nullptr;
       if (control_ring.used() > 0) {
         next = &control_ring;
+      } else if ((tx_file_len = controllerUsbFilesTake(&tx_file_record)) > 0) {
+        tx_remaining = tx_file_len;
+        tx_records++;
+        continue;
       } else if (packet_ring.used() > 0) {
         next = &packet_ring;
       } else {
@@ -857,17 +915,30 @@ void pumpTxLocked() {
       break;
     }
     const uint8_t* span = nullptr;
-    uint32_t n = tx_ring->readSpan(&span);
-    if (n > tx_remaining) {
+    uint32_t n = 0;
+    if (tx_file_record != nullptr) {
+      span = tx_file_record + (tx_file_len - tx_remaining);
       n = tx_remaining;
+    } else {
+      n = tx_ring->readSpan(&span);
+      if (n > tx_remaining) {
+        n = tx_remaining;
+      }
     }
     if (n > writable) {
       n = writable;
     }
     const uint32_t written = tud_vendor_write(span, n);
-    tx_ring->consume(written);
+    if (tx_file_record == nullptr) {
+      tx_ring->consume(written);
+    }
     tx_remaining -= written;
     tx_bytes += written;
+    if (tx_file_record != nullptr && tx_remaining == 0) {
+      // Free the stage buffer now so the next chunk can be read this loop.
+      tx_file_record = nullptr;
+      controllerUsbFilesSent(nowMs());
+    }
     if (written < n || written == 0) {
       break;
     }
@@ -934,6 +1005,8 @@ void controllerUsbCaptureTask() {
 #if USB_CAPTURE_SYNTHETIC_ENABLED
   runSyntheticGenerator();
 #endif
+  // SD reads happen outside __usb_mutex so USB servicing isn't held up.
+  controllerUsbFilesStage(now_ms);
 
   // core1 never touches USB, so this only fails while the USB IRQ task runs.
   if (!mutex_try_enter(&__usb_mutex, nullptr)) {
